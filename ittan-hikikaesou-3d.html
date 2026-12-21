@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>一旦引き返そう｜3D 夜の街</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#151316;color:#fff4e8;font:16px/1.55 system-ui,sans-serif}main{width:min(940px,100% - 24px);margin:16px auto}a{color:#ffda55}header{display:flex;align-items:center;justify-content:space-between;gap:12px}h1,h2,p{margin:0}h1{font-size:clamp(1.35rem,5vw,2rem)}.hud{display:flex;justify-content:space-between;gap:8px;margin:12px 0;color:#ffda55;font-weight:800}#world{position:relative;height:clamp(260px,48svh,500px);overflow:hidden;border:1px solid #79514d;border-top:4px solid #ff625e;border-radius:14px;background:#242838}canvas{display:block;width:100%;height:100%}#map{position:absolute;inset:12px;background:repeating-linear-gradient(0deg,#303447 0 24px,#35394c 24px 25px);border-radius:8px}.dot{position:absolute;translate:-50% -50%;color:#ffc95c;font-weight:bold;text-shadow:0 2px #000}.player{color:#9df5dc;font-size:1.5rem}.controls{display:flex;justify-content:space-between;align-items:end;gap:10px;margin-top:10px}.dpad{display:grid;grid-template-columns:repeat(3,48px);gap:4px;touch-action:none;user-select:none}.up{grid-column:2}.left{grid-column:1;grid-row:2}.down{grid-column:2;grid-row:2}.right{grid-column:3;grid-row:2}button{font:inherit;font-weight:750;color:inherit;background:#302831;border:1px solid #806572;border-radius:8px;min-height:48px;padding:8px 12px;cursor:pointer}button:disabled{opacity:.55;cursor:default}.primary{background:#ffda55;color:#231a11;border-color:#ffda55}.hint,#render-status{color:#d8c6bf;margin-top:8px;font-size:.88rem}dialog{width:min(540px,100% - 24px);max-height:85svh;overflow:auto;background:#211b23;color:#fff4e8;border:1px solid #ad726d;border-radius:14px;padding:18px}dialog::backdrop{background:#08070ad9}.options{display:grid;gap:8px;margin-top:14px;text-align:left}.options button{text-align:left}.feedback{border-left:4px solid #ff625e;padding:12px;margin:14px 0;background:#38252f}button:focus-visible,a:focus-visible{outline:3px solid #ffda55;outline-offset:3px}
+</style>
+<main>
+<header><h1>3Dゲーム｜夜の街</h1><a href="./index.html">モード選択へ</a></header>
+<div class="hud"><span id="target"></span><span id="count"></span></div>
+<div id="world" aria-label="夜の街のゲーム画面"><div id="map" aria-hidden="true"><span id="marker" class="dot">◆</span><span id="avatar" class="dot player">●</span></div></div>
+<p id="render-status" role="status">3Dを読み込み中。地図でも操作できます。</p>
+<div class="controls">
+  <div class="dpad" aria-label="移動">
+    <button class="up" data-move="up" aria-label="上へ移動">↑</button>
+    <button class="left" data-move="left" aria-label="左へ移動">←</button>
+    <button class="down" data-move="down" aria-label="下へ移動">↓</button>
+    <button class="right" data-move="right" aria-label="右へ移動">→</button>
+  </div>
+  <button class="primary" id="interact" disabled>状況を見る</button>
+</div>
+<p class="hint" id="hint">方向キー・WASD、または画面の矢印で光る地点へ。近づいたら「状況を見る」。</p>
+<dialog id="event" aria-labelledby="event-title"></dialog>
+</main>
+<script>
+const missions = [
+  {name:'街灯の下', x:-7, z:4, title:'送信する寸前', story:'支払いが迫り、嘘のメッセージで送金を頼もうとしている。まだ送信していない。',
+   options:['送信画面を閉じ、支払先に相談する','焦って、そのまま送信しようとする'], safe:0,
+   feedback:'現在バイアス。焦ると、目先の解決を重く見て、その先の影響を見落とすことがある。'},
+  {name:'広場', x:6, z:-6, title:'集合を求める連絡', story:'応募した仕事の相手に脅された。相手に会わずに、安全な場所にとどまれる。',
+   options:['ここまで関わったからと、相手に会おうとする','相手に会わず、安全な場所から警察に相談する'], safe:1,
+   feedback:'サンクコスト効果。応募に手間をかけたことが、続ける理由に見えてくることがある。ここから先の安全を基準に考えよう。'},
+  {name:'帰り道', x:-6, z:-11, title:'口論の最中', story:'言い争いが激しくなり、手が出そうになった。安全にその場を離れられる。',
+   options:['会話を中断し、安全な場所へ離れる','そのまま言い返そうとする'], safe:0,
+   feedback:'怒りと意思決定。怒りが強いと、その場の言い返しに意識が向きやすい。距離を取って、次の行動を考えよう。'}
+];
+const byId = id => document.getElementById(id);
+const dialog = byId('event');
+const interact = byId('interact');
+const directions = {up:[0,-1],down:[0,1],left:[-1,0],right:[1,0]};
+const keys = {arrowup:'up',w:'up',arrowdown:'down',s:'down',arrowleft:'left',a:'left',arrowright:'right',d:'right'};
+const held = new Map();
+const bounds = {x:11,z:14};
+let player, stage, firstChoices, previous = 0;
+let draw3D = null;
+
+function reset() {
+  player = {x:0,z:10};
+  stage = 0;
+  firstChoices = 0;
+  held.clear();
+  updateHud();
+}
+
+function updateHud() {
+  const mission = missions[stage];
+  byId('target').textContent = mission ? '行き先　'+mission.name : '全シーン終了';
+  byId('count').textContent = '回避 '+stage+' / '+missions.length;
+  byId('marker').hidden = !mission;
+  interact.disabled = true;
+}
+
+function move(dx,dz,dt) {
+  player.x = Math.max(-bounds.x,Math.min(bounds.x,player.x+dx*dt*6));
+  player.z = Math.max(-bounds.z,Math.min(bounds.z,player.z+dz*dt*6));
+}
+
+function place(element, point) {
+  element.style.left = (50+point.x/bounds.x*44)+'%';
+  element.style.top = (50+point.z/bounds.z*44)+'%';
+}
+
+function tick(time) {
+  const dt = Math.min((time-previous)/1000,.04);
+  previous = time;
+  if (!dialog.open) {
+    let dx=0, dz=0;
+    for (const direction of new Set(held.values())) {
+      dx+=directions[direction][0];
+      dz+=directions[direction][1];
+    }
+    const length=Math.hypot(dx,dz);
+    if(length) move(dx/length,dz/length,dt);
+  }
+  const mission=missions[stage];
+  interact.disabled=!mission || Math.hypot(player.x-mission.x,player.z-mission.z)>2.1 || dialog.open;
+  if(draw3D) draw3D(time,mission);
+  else {
+    place(byId('avatar'),player);
+    if(mission) place(byId('marker'),mission);
+  }
+  requestAnimationFrame(tick);
+}
+
+function openMission() {
+  if(interact.disabled) return;
+  const mission=missions[stage];
+  held.clear();
+  dialog.innerHTML='<h2 id="event-title">'+mission.title+'</h2><p>'+mission.story+'</p><div class="options">'+mission.options.map((option,index)=>'<button type="button" data-answer="'+index+'">'+option+'</button>').join('')+'</div>';
+  dialog.querySelectorAll('[data-answer]').forEach(button=>button.onclick=()=>answer(mission,Number(button.dataset.answer)));
+  dialog.showModal();
+}
+
+function answer(mission,index) {
+  const safe=index===mission.safe;
+  if(safe) firstChoices++;
+  dialog.innerHTML='<h2 id="event-title">'+(safe?'危機を回避した':'まだ引き返せる')+'</h2><p class="feedback">'+mission.feedback+'</p><p>ここで取れる行動<br>'+mission.options[mission.safe]+'</p><button class="primary" type="button" id="next">'+(safe?'先へ進む':'引き返して先へ進む')+'</button>';
+  byId('next').focus();
+  byId('next').onclick=()=>{
+    stage++;
+    updateHud();
+    if(stage<missions.length) {
+      dialog.close();
+      byId('target').setAttribute('tabindex','-1');
+      byId('target').focus();
+    } else {
+      dialog.innerHTML='<h2 id="event-title">3つの場面をクリア</h2><p class="feedback">最初に安全な行動を選んだ回数　'+firstChoices+' / '+missions.length+'</p><div class="options"><button class="primary" type="button" id="replay">もう一度プレイ</button><a href="./index.html">モード選択へ</a></div>';
+      byId('replay').focus();
+      byId('replay').onclick=()=>{reset();dialog.close();document.querySelector('[data-move]').focus();};
+    }
+  };
+}
+
+interact.onclick=openMission;
+dialog.addEventListener('cancel',event=>event.preventDefault());
+window.addEventListener('keydown',event=>{
+  if(dialog.open || event.altKey || event.ctrlKey || event.metaKey) return;
+  const key=event.key.toLowerCase();
+  if(keys[key]) {event.preventDefault();held.set(key,keys[key]);}
+  if(key==='e' && !event.repeat) openMission();
+});
+window.addEventListener('keyup',event=>held.delete(event.key.toLowerCase()));
+window.addEventListener('blur',()=>held.clear());
+document.addEventListener('visibilitychange',()=>{if(document.hidden) held.clear();});
+document.querySelectorAll('[data-move]').forEach(button=>{
+  button.addEventListener('pointerdown',event=>{
+    button.setPointerCapture(event.pointerId);
+    held.set(event.pointerId,button.dataset.move);
+  });
+  for(const type of ['pointerup','pointercancel','lostpointercapture']) {
+    button.addEventListener(type,event=>held.delete(event.pointerId));
+  }
+  button.addEventListener('click',event=>{if(event.detail===0) move(...directions[button.dataset.move],.12);});
+});
+
+async function init3D() {
+  const THREE=await import('https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js');
+  const world=byId('world');
+  const renderer=new THREE.WebGLRenderer({antialias:true});
+  renderer.setPixelRatio(Math.min(devicePixelRatio,1.7));
+  const scene=new THREE.Scene();
+  scene.background=new THREE.Color(0x181d2d);
+  scene.fog=new THREE.Fog(0x181d2d,29,65);
+  const camera=new THREE.PerspectiveCamera(44,1,.1,90);
+  scene.add(new THREE.HemisphereLight(0xffe1be,0x495778,2.25));
+  const moon=new THREE.DirectionalLight(0xc4d4ff,2.2);
+  moon.position.set(5,14,8);
+  scene.add(moon);
+  const materials=new Map();
+  function box(w,h,d,x,y,z,color,parent=scene) {
+    if(!materials.has(color)) materials.set(color,new THREE.MeshStandardMaterial({color}));
+    const mesh=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),materials.get(color));
+    mesh.position.set(x,y,z);
+    parent.add(mesh);
+    return mesh;
+  }
+  box(54,.2,50,0,-.12,0,0x282b36);
+  box(6,.03,39,0,.01,0,0x383d49);
+  box(27,.04,5,0,.02,-6,0x383d49);
+  for(let z=-16;z<=16;z+=3) {
+    box(.12,.025,1.2,0,.035,z,0xb7a572);
+    for(const x of [-15,15]) {
+      const height=4+((z+16)%7);
+      box(5,height,2.7,x,height/2,z,0x383449);
+      for(let y=1.6;y<height-.3;y+=1.7) box(.12,.55,1.2,x>0?12.45:-12.45,y,z,0xdba96a);
+    }
+  }
+  for(const x of [-8,8]) {
+    for(const z of [-12,0,10]) {
+      box(.15,3.5,.15,x,1.75,z,0x465067);
+      box(.60,.22,.60,x,3.52,z,0xffcc72);
+      const glow=new THREE.PointLight(0xffbc6b,21,11);
+      glow.position.set(x,3.36,z);
+      scene.add(glow);
+    }
+  }
+  const character=new THREE.Group();
+  scene.add(character);
+  box(.62,.78,.36,0,.90,0,0x52747a,character);
+  box(.44,.42,.43,0,1.49,0,0xe3aa85,character);
+  box(.46,.14,.45,0,1.73,0,0x282027,character);
+  box(.22,.55,.25,-.16,.29,0,0x242c39,character);
+  box(.22,.55,.25,.16,.29,0,0x242c39,character);
+  const beacon=new THREE.Mesh(new THREE.OctahedronGeometry(.57),new THREE.MeshBasicMaterial({color:0xffcd56}));
+  scene.add(beacon);
+  const ring=new THREE.Mesh(new THREE.RingGeometry(.82,1.01,36),new THREE.MeshBasicMaterial({color:0xffcd56,side:THREE.DoubleSide}));
+  ring.rotation.x=-Math.PI/2;
+  scene.add(ring);
+  function resize() {
+    const width=world.clientWidth,height=world.clientHeight;
+    camera.aspect=width/height;
+    camera.updateProjectionMatrix();
+    renderer.setSize(width,height,false);
+  }
+  new ResizeObserver(resize).observe(world);
+  resize();
+  world.append(renderer.domElement);
+  renderer.domElement.setAttribute('aria-hidden','true');
+  renderer.domElement.addEventListener('webglcontextlost',()=>{
+    draw3D=null;
+    renderer.domElement.remove();
+    byId('map').hidden=false;
+    byId('render-status').textContent='3D表示が中断されたため、地図に切り替えました。';
+  });
+  byId('map').hidden=true;
+  byId('render-status').textContent='';
+  draw3D=(time,mission)=>{
+    character.position.set(player.x,0,player.z);
+    camera.position.set(player.x,10,player.z+11);
+    camera.lookAt(player.x,0,player.z-2);
+    ring.visible=beacon.visible=Boolean(mission);
+    if(mission) {
+      beacon.position.set(mission.x,1.55+Math.sin(time/350)*.18,mission.z);
+      beacon.rotation.y=time/700;
+      ring.position.set(mission.x,.06,mission.z);
+    }
+    renderer.render(scene,camera);
+  };
+}
+
+reset();
+requestAnimationFrame(tick);
+init3D().catch(()=>{byId('render-status').textContent='3Dを読み込めませんでした。地図でゲームを続けられます。';});
+</script>
+</html>
